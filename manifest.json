@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "My Meet Recorder",
+  "version": "1.0.0",
+  "description": "Record your own Google Meet calls (video + audio + your mic) to a local folder. Shows a visible recording badge.",
+  "permissions": ["tabCapture", "offscreen", "downloads", "storage", "tabs"],
+  "host_permissions": ["https://meet.google.com/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html", "default_title": "Meet Recorder" },
+  "content_scripts": [
+    {
+      "matches": ["https://meet.google.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

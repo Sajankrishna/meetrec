@@ -1,0 +1,34 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body { font: 15px system-ui, sans-serif; max-width: 520px; margin: 40px auto; padding: 0 20px; color: #111; }
+    h1 { font-size: 20px; }
+    #state { font-weight: 700; padding: 10px 12px; border-radius: 8px; margin: 16px 0; }
+    .ok { background: #e6f4ea; color: #0a7d28; }
+    .err { background: #fdecec; color: #c00; }
+    .wait { background: #eef; color: #335; }
+    button { padding: 10px 16px; border: 0; border-radius: 8px; background: #1a73e8; color: #fff; font-weight: 700; cursor: pointer; }
+    ol { line-height: 1.6; }
+    code { background: #f2f2f2; padding: 1px 5px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <h1>Allow the microphone</h1>
+  <p>This lets Meet Recorder capture your own voice. You only need to do this once.</p>
+  <div id="state" class="wait">Requesting microphone…</div>
+  <button id="retry">Request again</button>
+
+  <div id="help" style="display:none">
+    <p>Chrome is blocking the microphone for this extension. To fix it:</p>
+    <ol>
+      <li>Look at the <b>left end of the address bar</b> for a camera/microphone icon, click it, choose <b>Always allow</b>, then click <b>Request again</b>.</li>
+      <li>If there is no icon, the browser may have remembered a "Block". Copy this address into a new tab to find the mic setting, or just click <b>Request again</b> and choose <b>Allow</b> when prompted.</li>
+    </ol>
+  </div>
+
+  <p style="margin-top:28px;color:#777;font-size:13px">When it says allowed, you can close this tab and start recording from the extension icon.</p>
+  <script src="mic.js"></script>
+</body>
+</html>
