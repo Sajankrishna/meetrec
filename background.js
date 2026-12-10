@@ -1,6 +1,12 @@
-// Service worker: coordinates start/stop. The offscreen document is the real recorder
-// and the source of truth (the worker can be put to sleep mid-call).
+// Service worker: coordinates start/stop/pause and downloads. The offscreen document is the
+// real recorder and the source of truth (the worker can be put to sleep mid-call).
+importScripts("shared.js"); // cleanFolder, meetingTitle
 const log = (...a) => console.log("[MeetRec/bg]", ...a);
+
+// Downloads we started: id -> { filename, audioNote, durationMs }. Kept in memory because a
+// small download can finish before a storage write lands, and mirrored to storage.session in
+// case the worker restarts while a Save dialog is open.
+const ourDownloads = new Map();
 
 async function hasOffscreen() {
   return await chrome.offscreen.hasDocument();
@@ -15,16 +21,27 @@ async function ensureOffscreen() {
   });
 }
 
-async function offscreenRecording() {
-  if (!(await hasOffscreen())) return false;
+async function offscreenState() {
+  if (!(await hasOffscreen())) return null;
   try {
-    const s = await chrome.runtime.sendMessage({ target: "offscreen", type: "state" });
-    return !!(s && s.recording);
-  } catch (e) { return false; }
+    return await chrome.runtime.sendMessage({ target: "offscreen", type: "state" });
+  } catch (e) { return null; }
+}
+
+async function offscreenRecording() {
+  const s = await offscreenState();
+  return !!(s && s.recording);
+}
+
+// Close the recorder document once it is neither recording nor saving.
+async function closeOffscreenIfIdle() {
+  const s = await offscreenState();
+  if (!s || s.recording || s.busy) return;
+  try { await chrome.offscreen.closeDocument(); log("offscreen closed"); } catch (e) {}
 }
 
 async function startRecording(tabId) {
-  if (await offscreenRecording()) return { ok: false, error: "Already recording. Click Stop first." };
+  if (await offscreenRecording()) return { ok: false, error: "Already recording. Stop the current recording first." };
   if (tabId == null) return { ok: false, error: "No tab to record." };
 
   const tab = await chrome.tabs.get(tabId);
@@ -37,7 +54,7 @@ async function startRecording(tabId) {
     streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
   } catch (e) {
     log("getMediaStreamId failed", e);
-    return { ok: false, error: "Could not capture the tab. Click the toolbar icon on the Meet tab, then Start." };
+    return { ok: false, error: "Chrome needs one click on the extension's toolbar icon on this Meet tab first. Click the icon, then start." };
   }
 
   await ensureOffscreen();
@@ -48,49 +65,154 @@ async function startRecording(tabId) {
     streamId,
     includeMic: o.includeMic !== false,
     askWhereToSave: !!o.askWhereToSave,
-    subfolder: (o.subfolder || "MeetRecordings").replace(/^\/+|\/+$/g, "")
+    subfolder: cleanFolder(o.subfolder)
   });
 
   if (resp && resp.ok) {
-    await chrome.storage.local.set({ recordingTabId: tabId });
-    badge(true);
-    tell(tabId, true);
+    await chrome.storage.local.set({
+      recordingTabId: tabId,
+      recordingMeta: { title: meetingTitle(tab), url: tab.url }
+    });
+    indicate("rec");
+    tell(tabId, "rec", 0);
     log("recording started on tab", tabId);
   } else {
     log("offscreen start failed", resp);
+    await closeOffscreenIfIdle();
   }
   return resp || { ok: false, error: "The recorder did not respond." };
 }
 
 async function stopRecording() {
-  if (!(await hasOffscreen())) { badge(false); return { ok: false, error: "Nothing is recording." }; }
+  if (!(await hasOffscreen())) { await markStopped(); return { ok: false, error: "Nothing is recording." }; }
   let resp;
   try {
     resp = await chrome.runtime.sendMessage({ target: "offscreen", type: "stop" });
   } catch (e) {
     resp = { ok: false, error: String(e && e.message || e) };
   }
-  const { recordingTabId } = await chrome.storage.local.get("recordingTabId");
-  if (recordingTabId != null) tell(recordingTabId, false);
-  await chrome.storage.local.remove("recordingTabId");
-  badge(false);
+  await markStopped();
   log("stop requested", resp);
   return resp || { ok: true };
 }
 
-function badge(on) {
-  chrome.action.setBadgeText({ text: on ? "REC" : "" });
-  chrome.action.setBadgeBackgroundColor({ color: "#d00000" });
+// Pause or resume; the offscreen recorder answers with its new state.
+async function setPaused(paused) {
+  if (!(await offscreenRecording())) return { ok: false, error: "Nothing is recording." };
+  let s;
+  try {
+    s = await chrome.runtime.sendMessage({ target: "offscreen", type: paused ? "pause" : "resume" });
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) };
+  }
+  if (!s || !s.ok) return s || { ok: false, error: "The recorder did not respond." };
+  const state = s.paused ? "paused" : "rec";
+  indicate(state);
+  const { recordingTabId } = await chrome.storage.local.get("recordingTabId");
+  if (recordingTabId != null) tell(recordingTabId, state, s.elapsedMs);
+  return { ok: true, paused: s.paused };
 }
 
-function tell(tabId, on) {
-  chrome.tabs.sendMessage(tabId, { type: "rec-state", on }).catch(() => {});
+// Chrome's first video recording in a browser session takes about 10 seconds to begin and
+// loses the video in that gap. Do a tiny throwaway recording once per session, as soon as a
+// Meet page opens, so the real one starts at once. See warm() in offscreen.js.
+let warmingNow = false;
+async function warmEncoder() {
+  if (warmingNow) return;
+  const { warmed } = await chrome.storage.session.get("warmed");
+  if (warmed) return;
+  warmingNow = true;
+  try {
+    await ensureOffscreen();
+    const r = await chrome.runtime.sendMessage({ target: "offscreen", type: "warm" });
+    if (r && r.ok) await chrome.storage.session.set({ warmed: true });
+  } catch (e) {
+    log("warm-up failed", e);
+  } finally {
+    warmingNow = false;
+    await closeOffscreenIfIdle();
+  }
 }
+
+// Clear every "recording" indicator: icon, badge, page pill, remembered tab.
+async function markStopped() {
+  const { recordingTabId } = await chrome.storage.local.get("recordingTabId");
+  if (recordingTabId != null) tell(recordingTabId, "off", 0);
+  await chrome.storage.local.remove(["recordingTabId", "recordingMeta"]);
+  indicate("off");
+}
+
+// Toolbar icon and badge for "off" | "rec" | "paused".
+function indicate(state) {
+  const set = state === "off" ? "idle" : "rec";
+  chrome.action.setIcon({ path: { 16: `icons/${set}-16.png`, 32: `icons/${set}-32.png`, 48: `icons/${set}-48.png` } });
+  chrome.action.setBadgeText({ text: state === "rec" ? "REC" : state === "paused" ? "II" : "" });
+  chrome.action.setBadgeBackgroundColor({ color: state === "paused" ? "#b06000" : "#d00000" });
+  chrome.action.setTitle({ title: state === "rec" ? "Meet Recorder: recording" : state === "paused" ? "Meet Recorder: paused" : "Meet Recorder" });
+}
+
+// Tell the Meet page's pill what is happening.
+function tell(tabId, state, elapsedMs) {
+  chrome.tabs.sendMessage(tabId, { type: "rec-state", state, elapsedMs: elapsedMs || 0 }).catch(() => {});
+}
+
+async function rememberDownload(id, info) {
+  ourDownloads.set(id, info);
+  const key = "dl-" + id;
+  await chrome.storage.session.set({ [key]: info });
+  // The download may already have finished and been taken while we were writing.
+  if (!ourDownloads.has(id)) await chrome.storage.session.remove(key);
+}
+
+async function takeDownload(id) {
+  const key = "dl-" + id;
+  let info = ourDownloads.get(id);
+  ourDownloads.delete(id);
+  if (!info) info = (await chrome.storage.session.get(key))[key];
+  await chrome.storage.session.remove(key);
+  return info || null;
+}
+
+// After a browser restart nothing can still be recording; drop stale indicators.
+chrome.runtime.onStartup.addListener(() => { markStopped(); });
 
 // If the recorded tab closes, stop so the file is still saved.
 chrome.tabs.onRemoved.addListener(async (id) => {
   const { recordingTabId } = await chrome.storage.local.get("recordingTabId");
   if (id === recordingTabId) stopRecording();
+});
+
+// When one of our downloads finishes, record the result and free the temp file.
+chrome.downloads.onChanged.addListener(async (d) => {
+  const state = d.state && d.state.current;
+  if (state !== "complete" && state !== "interrupted") return;
+  const info = await takeDownload(d.id);
+  if (!info) return; // not ours
+
+  if (state === "complete") {
+    let item = null;
+    try { [item] = await chrome.downloads.search({ id: d.id }); } catch (e) {}
+    await chrome.storage.local.set({
+      lastSave: {
+        ok: true,
+        filename: info.filename,
+        path: (item && item.filename) || null,
+        bytes: (item && item.fileSize) || 0,
+        durationMs: info.durationMs || 0,
+        audioNote: info.audioNote,
+        downloadId: d.id,
+        at: Date.now()
+      }
+    });
+  } else {
+    const why = (d.error && d.error.current) || "unknown reason";
+    const text = why === "USER_CANCELED" ? "You cancelled the Save dialog, so the recording was not saved." : "Download interrupted: " + why;
+    await chrome.storage.local.set({ lastSave: { ok: false, error: text, at: Date.now() } });
+  }
+  log("download", d.id, state);
+
+  try { await chrome.runtime.sendMessage({ target: "offscreen", type: "cleanup", filename: info.filename }); } catch (e) {}
+  await closeOffscreenIfIdle();
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -108,26 +230,54 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     } else if (msg.type === "stop") {
       sendResponse(await stopRecording());
 
+    } else if (msg.type === "pause" || msg.type === "resume") {
+      sendResponse(await setPaused(msg.type === "pause"));
+
     } else if (msg.type === "status") {
-      const rec = await offscreenRecording();
-      const { lastSave } = await chrome.storage.local.get("lastSave");
-      sendResponse({ recording: rec, lastSave: lastSave || null });
+      const s = await offscreenState();
+      const rec = !!(s && s.recording);
+      const { lastSave, recordingTabId, recordingMeta } =
+        await chrome.storage.local.get(["lastSave", "recordingTabId", "recordingMeta"]);
+      sendResponse({
+        recording: rec,
+        paused: rec && !!s.paused,
+        elapsedMs: rec ? s.elapsedMs : 0,
+        bytes: rec ? s.bytes : 0,
+        levels: rec ? s.levels : null,
+        audioNote: rec ? s.audioNote : "",
+        meta: rec ? recordingMeta || null : null,
+        recordingHere: rec && sender.tab != null && sender.tab.id === recordingTabId,
+        lastSave: lastSave || null
+      });
+
+    } else if (msg.type === "warm") {
+      // Sent when a Meet page or the popup opens; answer at once, warm up in the background.
+      sendResponse({ ok: true });
+      await warmEncoder();
+
+    } else if (msg.type === "rec-ended") {
+      // The offscreen recorder stopped by itself (the tab could no longer be captured).
+      await markStopped();
+      log("recording ended by the tab");
 
     } else if (msg.type === "save-result") {
-      // Reported by the offscreen recorder after it tries to save.
-      chrome.storage.local.set({ lastSave: { ok: msg.ok, error: msg.error, filename: msg.filename, at: Date.now() } });
+      // Reported by the offscreen recorder when saving failed.
+      await chrome.storage.local.set({
+        lastSave: { ok: msg.ok, error: msg.error, filename: msg.filename, audioNote: msg.audioNote, at: Date.now() }
+      });
       log("save-result", msg);
+      await closeOffscreenIfIdle();
 
     } else if (msg.type === "do-download") {
-      // Fallback path: the offscreen handed us a data URL to download.
-      chrome.downloads.download({ url: msg.url, filename: msg.filename, saveAs: msg.saveAs }, (id) => {
-        const err = chrome.runtime.lastError;
-        chrome.storage.local.set({
-          lastSave: err ? { ok: false, error: err.message, at: Date.now() }
-                        : { ok: true, filename: msg.filename, at: Date.now() }
-        });
-        log("fallback download", err ? err.message : "ok id " + id);
-      });
+      // The offscreen document cannot use chrome.downloads, so it hands us a URL to save.
+      try {
+        const id = await chrome.downloads.download({ url: msg.url, filename: msg.filename, saveAs: !!msg.saveAs });
+        await rememberDownload(id, { filename: msg.filename, audioNote: msg.audioNote, durationMs: msg.durationMs });
+        sendResponse({ ok: true, id });
+      } catch (e) {
+        log("download failed", e);
+        sendResponse({ ok: false, error: String(e && e.message || e) });
+      }
 
     } else {
       sendResponse({ ok: true });
